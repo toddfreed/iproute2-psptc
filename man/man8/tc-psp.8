@@ -1,0 +1,166 @@
+.TH "PSP action in tc" 8 "9 Dec 2026" "iproute2" "Linux"
+
+.SH NAME
+psp - PSP tunnel mode action
+.SH SYNOPSIS
+.in +8
+.ti -8
+.BR tc " ... " "action psp" " { "
+.BI "encap assoc" " ASSOC_ID"
+.BI dst_ip " ADDR"
+.RB "[ " src_ip
+.IR ADDR " ] [ "
+.B tos
+.IR TOS " ] [ "
+.B ttl
+.IR TTL " ]"
+.RB " | " decap " } [ "
+.IR CONTROL " ] [ "
+.BI index " INDEX"
+.RB " ]"
+
+.ti -8
+.BR tc " ... " "action psp index"
+.I INDEX
+
+.ti -8
+.IR CONTROL " := { "
+.BR reclassify " | " pipe " | " drop " | " continue " | " pass " | " goto " " chain " " CHAIN_INDEX " | " jump " " JUMP_COUNT " }"
+.SH DESCRIPTION
+The
+.B psp
+action is for PSP (PSP Security Protocol) tunnel mode, with keys from the PSP
+netlink family: Rx SPIs and their keys from rx-spi-alloc, and Tx associations
+from assoc-add (assoc-get, assoc-del). The PSP device encrypts and decrypts
+the packets, and a PSP tunnel device
+.RB ( "ip link add DEV type psp" )
+receives the decrypted packets.
+.SH OPTIONS
+.TP
+.BI "encap assoc" " ASSOC_ID " "dst_ip" " ADDR"
+Attach the Tx association
+.IR ASSOC_ID ,
+created with the PSP netlink
+.B assoc-add
+command, and the outer addresses of the tunnel to the packet, like
+.BR "tunnel_key set" ,
+followed by a redirect to the PSP tunnel device
+.RB ( "mirred egress redirect" ).
+A driver offloads the two as one encapsulation, and the device adds the outer
+headers and encrypts the packet. encap is offload only: it requires
+.BR skip_sw .
+.TP
+.BI src_ip " ADDR"
+The outer source address. By default, the route to
+.B dst_ip
+selects one.
+.TP
+.BI tos " TOS"
+The TOS (traffic class) of the outer header.
+.TP
+.BI ttl " TTL"
+The TTL (hop limit) of the outer header. By default, the route's.
+.TP
+.B decap
+Remove the PSP Rx state of a packet which the PSP device decrypted, so that
+the rule can redirect it, e.g. to a VF's representor. The rules which
+decapsulate go on the ingress of the PSP tunnel device, which receives the
+inner packets. decap is offload only too, but can't require
+.BR skip_sw ,
+which the rules of the PSP tunnel device, like those of any tunnel device,
+can't have: in software, it drops the packet. To take only the packets
+corresponding to one rx-spi-alloc, match packets with the
+.BR flower " keys " psp_spi ", " psp_ver " and " psp_dev .
+.IP
+An SPI from
+.B rx-spi-alloc
+is valid until the PSP device's key has been rotated twice. After that, the
+device can allocate the same SPI value again, and a rule which still matches it
+takes the packets of the new allocation. Delete such rules before the second
+key rotation after the allocation; the PSP netlink family notifies each key
+rotation
+.RB ( key-rotate-ntf ).
+.TP
+.I CONTROL
+How to continue after this action, see
+.BR tc-actions (8).
+The default is
+.BR pipe .
+.TP
+.BI index " INDEX"
+Use the action of index
+.IR INDEX ,
+to create it, or to reference an existing one. Without
+.B encap
+or
+.BR decap ,
+reference an existing action.
+.SH EXAMPLES
+Send the traffic of the VF behind representor eth1 through a PSP tunnel to
+2001:db8::2, with Tx association 3:
+
+.RS
+.EX
+ip link add psp0 type psp
+ip link set psp0 up
+tc filter add dev eth1 ingress protocol ipv6 flower skip_sw \\
+	action psp encap assoc 3 src_ip 2001:db8::1 dst_ip 2001:db8::2 \\
+	action mirred egress redirect dev psp0
+.EE
+.RE
+
+Take the packets which the PSP device (ID 1) decrypted with an SPI from
+rx-spi-alloc, remove their PSP state, and send them to the VF:
+
+.RS
+.EX
+tc filter add dev psp0 ingress protocol ipv6 flower \\
+	psp_spi 0x80000001 psp_ver 0 psp_dev 1 \\
+	action psp decap \\
+	action vlan push_eth dst_mac 02:00:00:00:00:01 src_mac 02:00:00:00:00:fe \\
+	action mirred egress redirect dev eth1
+.EE
+.RE
+
+Drop the rest of what PSP devices decrypted, behind the decap rules
+(psp_spi 0/0 matches the packets of every PSP device):
+
+.RS
+.EX
+tc filter add dev psp0 ingress protocol all pref 100 \\
+	flower psp_spi 0/0 action drop
+.EE
+.RE
+
+The rules of the PSP tunnel device can't be added with
+.BR skip_sw ,
+as for any tunnel device: a driver which supports PSP offloads them, and they
+are also kept in software.
+.B in_hw
+.RB ( "tc filter show" )
+shows that a rule is offloaded. Offloaded, the catch-all drops these packets
+in the device, and only its hardware counter
+.RB ( "tc -s" )
+shows them. To inspect them, add the catch-all with
+.B skip_hw
+instead, or remove it: they then reach the PSP tunnel device in software,
+where packet capture (e.g.
+.BR "tcpdump -i psp0" )
+sees them before they are dropped. With the
+.B skip_hw
+catch-all, its software counter counts them. Without a catch-all, the PSP
+tunnel device drops them after its tc rules, and counts them in its
+rx_dropped.
+
+.RS
+.EX
+tc filter add dev psp0 ingress protocol all pref 100 \\
+	flower skip_hw psp_spi 0/0 action drop
+.EE
+.RE
+.SH SEE ALSO
+.BR tc (8),
+.BR tc-actions (8),
+.BR tc-flower (8),
+.BR tc-mirred (8),
+.BR tc-tunnel_key (8)
